@@ -217,9 +217,15 @@ CREATE INDEX IF NOT EXISTS idx_facts_referenced_date
     WHERE referenced_date IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_facts_interval
     ON atomic_facts (profile_id, interval_start, interval_end)
-    WHERE interval_start IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_facts_pending_corroboration
-    ON atomic_facts (profile_id, pending_corroboration);"""
+    WHERE interval_start IS NOT NULL;"""
+# idx_facts_pending_corroboration is intentionally NOT created here (see
+# M016's docstring for why): this base DDL runs unconditionally via
+# create_all_tables on every engine init, including against a pre-existing
+# DB from before M018 shipped, where CREATE TABLE IF NOT EXISTS no-ops and
+# leaves the column missing. An index DDL referencing that column here would
+# crash with "no such column: pending_corroboration" before the M018
+# migration (which adds the column first) ever runs. M018.apply() creates
+# this index itself, after confirming the column exists.
 
 
 # ---------------------------------------------------------------------------

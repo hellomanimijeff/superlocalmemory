@@ -26,6 +26,13 @@ Deferred like M011/M013/M015/M016 because ``atomic_facts`` is bootstrapped
 at engine init, not at migration time (``apply_all`` runs before engine
 init on daemon startup and would hit "no such table").
 
+Applied via a conditional apply(conn), like M016, rather than static DDL:
+SQLite has no ``ADD COLUMN IF NOT EXISTS``, and a static ALTER fails both on
+a fresh install (columns already exist — schema.py's create_all_tables bakes
+them into the base CREATE TABLE) and would otherwise need to run before the
+column exists on an upgrading DB. apply() checks each column individually so
+it's idempotent regardless of which case it's running against.
+
 Author: Varun Pratap Bhardwaj / Qualixar
 """
 
@@ -36,16 +43,45 @@ import sqlite3
 NAME = "M018_trust_gated_merge"
 DB_TARGET = "memory"
 
-DDL = """
-BEGIN IMMEDIATE;
-ALTER TABLE atomic_facts ADD COLUMN source_agent_id TEXT NOT NULL DEFAULT '';
-ALTER TABLE atomic_facts ADD COLUMN pending_corroboration INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE atomic_facts ADD COLUMN corroboration_agents_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE atomic_facts ADD COLUMN intent_flagged INTEGER NOT NULL DEFAULT 0;
-CREATE INDEX IF NOT EXISTS idx_facts_pending_corroboration
-    ON atomic_facts(profile_id, pending_corroboration);
-COMMIT;
-"""
+_COLUMNS = {
+    "source_agent_id": "TEXT NOT NULL DEFAULT ''",
+    "pending_corroboration": "INTEGER NOT NULL DEFAULT 0",
+    "corroboration_agents_json": "TEXT NOT NULL DEFAULT '[]'",
+    "intent_flagged": "INTEGER NOT NULL DEFAULT 0",
+}
+
+# Retained for the migration log's drift hash and as documentation of intent.
+# apply() below is the authoritative, idempotent executor.
+DDL = ";".join(
+    [f"ALTER TABLE atomic_facts ADD COLUMN {col} {ddl_type}" for col, ddl_type in _COLUMNS.items()]
+    + [
+        "CREATE INDEX IF NOT EXISTS idx_facts_pending_corroboration "
+        "ON atomic_facts(profile_id, pending_corroboration)",
+    ],
+)
+
+
+def apply(conn: sqlite3.Connection) -> None:
+    """Idempotently add the four trust-gated-merge columns + index.
+
+    Skips if atomic_facts doesn't exist yet (deferred boot ordering); adds
+    each column only if missing; creates the index with IF NOT EXISTS. Safe
+    on fresh installs (columns already present from schema.py), upgrades
+    (columns missing), and partial/repeat applies.
+    """
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='atomic_facts'"
+    ).fetchone()
+    if not exists:
+        return
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(atomic_facts)").fetchall()}
+    for col, ddl_type in _COLUMNS.items():
+        if col not in cols:
+            conn.execute(f"ALTER TABLE atomic_facts ADD COLUMN {col} {ddl_type}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_facts_pending_corroboration "
+        "ON atomic_facts(profile_id, pending_corroboration)"
+    )
 
 
 def verify(conn: sqlite3.Connection) -> bool:
